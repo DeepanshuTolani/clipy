@@ -1,6 +1,6 @@
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { join, posix, win32 } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ConfigError, configPath, explainConfig, loadConfig, presetProvider, saveConfig, type ModelPreset, type StoredTranscription } from "../src/index.js";
 
@@ -61,6 +61,29 @@ describe("configPath", () => {
       expect(configPath({ HOME: "/h", APPDATA: "C:\\a", CLIPY_LOCAL_CONFIG: "/tmp/c.json" }, platform)).toBe("/tmp/c.json");
     }
   });
+
+  it("falls back to the OS home directory when the home variables are unset", () => {
+    expect(configPath({}, "linux")).toBe(posix.join(homedir(), ".config", "clipy-local", "config.json"));
+    expect(configPath({}, "darwin")).toBe(posix.join(homedir(), "Library", "Application Support", "clipy-local", "config.json"));
+    expect(configPath({}, "win32")).toBe(win32.join(homedir(), "AppData", "Roaming", "clipy-local", "config.json"));
+  });
+
+  it("treats blank variables as unset", () => {
+    // A blank override must not become the config path.
+    expect(configPath({ HOME: "/home/ana", CLIPY_LOCAL_CONFIG: "  " }, "linux")).toBe("/home/ana/.config/clipy-local/config.json");
+    // A blank XDG_CONFIG_HOME is ignored, like a relative one.
+    expect(configPath({ HOME: "/home/ana", XDG_CONFIG_HOME: "   " }, "linux")).toBe("/home/ana/.config/clipy-local/config.json");
+    // A blank APPDATA falls through to USERPROFILE.
+    expect(configPath({ APPDATA: " ", USERPROFILE: "C:\\Users\\ana" }, "win32")).toBe(
+      "C:\\Users\\ana\\AppData\\Roaming\\clipy-local\\config.json",
+    );
+    // A blank HOME falls through to the OS home directory.
+    expect(configPath({ HOME: "" }, "darwin")).toBe(posix.join(homedir(), "Library", "Application Support", "clipy-local", "config.json"));
+  });
+
+  it("trims the override but keeps the rest of the value", () => {
+    expect(configPath({ CLIPY_LOCAL_CONFIG: "  /tmp/my config.json " }, "linux")).toBe("/tmp/my config.json");
+  });
 });
 
 describe("loadConfig defaults", () => {
@@ -107,6 +130,30 @@ describe("presets", () => {
     expect(errorOf(() => presetProvider("openai")).message).toMatch(/OpenAI needs an API key.*CLIPY_MODEL_API_KEY/);
     expect(errorOf(() => presetProvider("custom", undefined, "m")).message).toMatch(/needs a base URL/);
     expect(presetProvider("custom", undefined, "m", "http://box:8080/v1")).toEqual({ baseUrl: "http://box:8080/v1", model: "m" });
+  });
+
+  it("rejects a base URL that is not http or https", () => {
+    for (const baseUrl of ["file:///etc/passwd", "ftp://box/v1", "localhost:11434/v1", "not a url"]) {
+      expect(errorOf(() => presetProvider("custom", undefined, "m", baseUrl)).message).toMatch(/must be an http:\/\/ or https:\/\/ URL/);
+      expect(errorOf(() => presetProvider("openai", "k", undefined, baseUrl)).message).toMatch(/must be an http:\/\/ or https:\/\/ URL/);
+    }
+  });
+
+  it("treats blank values as omitted and trims the ones it keeps", () => {
+    // A blank base URL keeps the preset's own; a blank model keeps its default.
+    expect(presetProvider("openai", " k ", "  ", "  ")).toEqual({ baseUrl: "https://api.openai.com/v1", model: "gpt-4.1-mini", apiKey: "k" });
+    expect(presetProvider("custom", "", " m ", " http://box:8080/v1 ")).toEqual({ baseUrl: "http://box:8080/v1", model: "m" });
+    // A blank key does not satisfy a hosted preset.
+    expect(errorOf(() => presetProvider("groq", "   ")).message).toMatch(/Groq needs an API key/);
+  });
+
+  it("names the valid presets when given an unknown one", () => {
+    const error = errorOf(() => presetProvider("anthropic" as ModelPreset, "k"));
+    expect(error).toBeInstanceOf(ConfigError);
+    expect(error.message).toContain('Unknown model provider "anthropic"');
+    for (const preset of ["openrouter", "openai", "gemini", "groq", "ollama", "lmstudio", "custom"]) {
+      expect(error.message).toContain(preset);
+    }
   });
 
   it("reports a missing Ollama model from the file with the file's path", () => {
